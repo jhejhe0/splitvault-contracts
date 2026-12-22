@@ -313,6 +313,15 @@ pub struct SubscriptionParams {
     pub interval_days: Option<u32>,
 }
 
+/// Active recurrence state for an open subscription invoice.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubscriptionState {
+    pub current_cycle: u32,
+    pub total_cycles: u32,
+    pub interval_days: Option<u32>,
+}
+
 /// Issue #414: Per-recipient payout configuration.
 #[contracttype]
 #[derive(Clone, Debug)]
@@ -321,16 +330,35 @@ pub struct Recipient {
     pub token: Address,
 }
 
+/// Proof snapshot for a finalized (`Released` or `Refunded`) invoice.
+///
+/// # Commitment Hash (v2)
+///
+/// `hash` is `SHA-256(0x02 || id.to_be_bytes() || funded.to_be_bytes() || status_byte)`
+/// (26 bytes total), preserving the full 128-bit width of `funded`.
+///
+/// Legacy v1 proofs (prior to #351) hashed a 17-byte unversioned preimage
+/// `id.to_be_bytes() || (funded as u64).to_be_bytes() || status_byte`.
+///
+/// # Observation Timestamp
+///
+/// `timestamp` is sampled from `env.ledger().timestamp()` on every read
+/// (observation time, **not** the historical settlement timestamp) and is
+/// intentionally excluded from `hash` so `id`, `status`, `funded`, and `hash`
+/// remain stable across repeated reads.
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct CompletionProof {
     pub id: u64,
     pub status: InvoiceStatus,
     pub funded: i128,
+    /// Ledger timestamp sampled at read time (observation time, not covered by `hash`).
     pub timestamp: u64,
     pub hash: BytesN<32>,
 }
 
+/// Per-payer payment proof verified live against current invoice state via
+/// `verify_payment_proof` (stateless; not persisted like [`PaymentCertificate`]).
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct PaymentProof {
@@ -817,6 +845,9 @@ pub struct InvoiceExt2 {
     /// Issue #188: whether this invoice is under active dispute.
     pub disputed: bool,
     pub admin_frozen: bool,
+    /// Issue #344: Independent reason string for administrative freezes so
+    /// creator pauses (`pause_reason`) and admin freezes never overwrite or clear each other.
+    pub admin_pause_reason: Option<String>,
     pub auction_on_expiry: bool,
     pub auction_end: u64,
     pub bids: Vec<Bid>,
@@ -885,6 +916,7 @@ impl InvoiceExt2 {
             arbiter: None,
             disputed: false,
             admin_frozen: false,
+            admin_pause_reason: None,
             auction_on_expiry: false,
             auction_end: 0,
             bids: Vec::new(env),
@@ -1102,6 +1134,7 @@ pub struct Invoice {
     pub arbiter: Option<Address>,
     pub disputed: bool,
     pub admin_frozen: bool,
+    pub admin_pause_reason: Option<String>,
     pub auction_on_expiry: bool,
     pub auction_end: u64,
     pub bids: Vec<Bid>,
@@ -1237,6 +1270,7 @@ impl Invoice {
                 arbiter: self.arbiter,
                 disputed: self.disputed,
                 admin_frozen: self.admin_frozen,
+                admin_pause_reason: self.admin_pause_reason,
                 auction_on_expiry: self.auction_on_expiry,
                 auction_end: self.auction_end,
                 bids: self.bids,
@@ -1344,6 +1378,7 @@ impl Invoice {
             arbiter: ext2.arbiter,
             disputed: ext2.disputed,
             admin_frozen: ext2.admin_frozen,
+            admin_pause_reason: ext2.admin_pause_reason,
             auction_on_expiry: ext2.auction_on_expiry,
             auction_end: ext2.auction_end,
             bids: ext2.bids,
@@ -1377,6 +1412,10 @@ impl Invoice {
     }
 }
 
+/// Durable, persisted settlement certificate issued once an invoice is
+/// `Released` (via `issue_certificate` and retrieved via `get_certificate`).
+/// Distinct from [`PaymentProof`], which is verified live against current
+/// per-payer payment totals.
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct PaymentCertificate {
@@ -1388,7 +1427,8 @@ pub struct PaymentCertificate {
     pub recipients: Vec<Address>,
     /// Ledger timestamp at which the invoice was released.
     pub release_timestamp: u64,
-    /// SHA-256 hash over (invoice_id || total || release_timestamp), deterministic for the same data.
+    /// SHA-256 hash over the XDR-encoded settlement context
+    /// `(contract_address, invoice_id, total, release_timestamp, funding_token, tokens, recipients, amounts)`.
     pub cert_hash: BytesN<32>,
 }
 
@@ -1608,6 +1648,7 @@ impl Invoice {
 /// independently, without needing to re-serialize or migrate the whole struct. It keeps
 /// `InvoiceCore`/`InvoiceExt`/`InvoiceExt2`'s existing XDR layouts completely untouched,
 /// since none of these new fields share storage with them.
+/// Issue #327 / #329 / #330: Extended per-invoice state.
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct InvoiceExt3 {
@@ -1622,6 +1663,15 @@ pub struct InvoiceExt3 {
     pub metadata_hash: Option<BytesN<32>>,
     /// Issue #330: recipients whose share has already been transferred.
     pub paid_recipients: Vec<Address>,
+}
+
+/// Issue #439: Consolidated snapshot combining `InvoiceSnapshot` and `InvoiceExt3`
+/// in a single atomic read invocation.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct ConsolidatedInvoiceSnapshot {
+    pub snapshot: InvoiceSnapshot,
+    pub ext3: InvoiceExt3,
 }
 
 /// Issue #562: Tombstone record for soft-deleted invoices.
@@ -1941,6 +1991,24 @@ pub struct PaymentRecord {
     pub invoice_id: u64,
     pub amount: i128,
     pub ledger: u32,
+}
+
+/// Issue #357: Combined view of global cancellation cooldown configuration and a
+/// specific creator's current cooldown expiry state, all expressed in ledger
+/// sequence numbers.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreatorCooldownStatus {
+    /// Configured global cancellation cooldown duration in ledgers (`0` = disabled).
+    pub cooldown_ledgers: u64,
+    /// Ledger sequence at which this creator's cooldown expires (`0` if never set).
+    pub cooldown_until_ledger: u64,
+    /// Ledger sequence sampled when building this view.
+    pub current_ledger: u64,
+    /// `true` iff `cooldown_until_ledger > 0 && current_ledger < cooldown_until_ledger`.
+    pub is_active: bool,
+    /// Remaining ledgers until the creator may create a new invoice (`0` when inactive).
+    pub remaining_ledgers: u64,
 }
 
 #[cfg(test)]

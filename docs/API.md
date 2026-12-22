@@ -415,6 +415,61 @@ pub fn pool_pay(env: Env, payer: Address, payments: Vec<InvoicePayment>)
 
 Batched payment across multiple invoices in a single transaction. Each `InvoicePayment` is `{ invoice_id: u64, amount: i128 }`.
 
+### `commit_payment`
+
+```rust
+pub fn commit_payment(env: Env, payer: Address, invoice_id: u64, commitment_hash: BytesN<32>)
+```
+
+First step of the two-transaction commit-reveal payment flow (front-running protection for standard payments). Requires `payer` authorization and checks that `pay` is not paused.
+
+- **Lifecycle**: Records `PaymentCommitment { commitment_hash, commit_ledger }` in persistent storage keyed by `(invoice_id, payer)` and extends its TTL past the expiry window. Rejects with `ActiveCommitmentExists` if an unrevealed commitment already exists for `(invoice_id, payer)`. Emits `payment_committed(invoice_id, payer, commit_ledger)`.
+- **No funds move on commit**: Token transfer and invoice accounting happen only when `reveal_payment` succeeds.
+- **Difference from confidential payments**: Unlike `pay_confidential` (which records an opaque commitment and range proof, emits `payment_received` with amount `0`, and settles via `reveal_confidential_total`) or Pedersen confidential payments (`pay` + `reveal_confidential_payment`, which hash a serialized BLS12-381 G1 curve point `C = value*G + blinding*H`), `commit_payment` commits to a plain SHA-256 digest of XDR-encoded `(invoice_id, amount)` plus a raw 32-byte `salt`.
+
+#### Canonical Commitment Hash Encoding
+
+The contract computes `commitment_hash` as `sha256(preimage)` over a 64-byte concatenation:
+
+1. `invoice_id.to_xdr()` — 12 bytes (`ScVal::U64`: 4-byte discriminant `0x00000004` + 8-byte big-endian `u64`)
+2. `amount.to_xdr()` — 20 bytes (`ScVal::I128`: 4-byte discriminant `0x0000000a` + 8-byte big-endian `hi: i64` + 8-byte big-endian `lo: u64`)
+3. `salt` — 32 raw bytes (`BytesN<32>`, appended directly without an XDR wrapper)
+
+**Example** (`invoice_id = 1`, `amount = 500`, `salt = 0x1111...11` [32 bytes of `0x11`]):
+
+- `invoice_id.to_xdr()`: `000000040000000000000001` (12 bytes)
+- `amount.to_xdr()`: `0000000a000000000000000000000000000001f4` (20 bytes)
+- `salt`: `1111111111111111111111111111111111111111111111111111111111111111` (32 bytes)
+- `SHA-256(preimage)`: `7c46e604ee914ae9da3c060cd3a03000f5e33db588a350c87b431dc8fc1aa513`
+
+### `reveal_payment`
+
+```rust
+pub fn reveal_payment(
+    env: Env,
+    payer: Address,
+    invoice_id: u64,
+    amount: i128,
+    salt: BytesN<32>,
+    nonce: u64,
+    auto_convert: bool,
+    donate_on_failure: bool,
+)
+```
+
+Second step of the commit-reveal payment flow. Requires `payer` authorization and checks that `pay` is not paused.
+
+- **Validation**: Loads the stored commitment for `(invoice_id, payer)` (panics `"commitment not found"` if absent), verifies `current_ledger - commit_ledger <= get_commitment_expiry()` (panics `"CommitmentExpired"` if expired), and checks that `sha256(invoice_id.to_xdr() || amount.to_xdr() || salt)` equals the stored `commitment_hash` (panics `"CommitmentMismatch"` on mismatch).
+- **Resulting payment semantics**: Removes the commitment from persistent storage and executes the standard `_pay` flow—transferring `amount` from `payer`, updating `funded`, recording the payment, auto-releasing if the funding target is met, and honoring `auto_convert` and `donate_on_failure`.
+
+### `get_commitment_expiry`
+
+```rust
+pub fn get_commitment_expiry(env: Env) -> u32
+```
+
+Returns the configured commitment expiry window in ledgers (defaults to `100` ledgers when `set_commitment_expiry` has not been called).
+
 ### `pay_confidential`
 
 ```rust
@@ -477,6 +532,22 @@ pub fn release_to_recipient(env: Env, invoice_id: u64, recipient: Address)
 ```
 
 Releases the pending payout to a single recipient. Used when the invoice has per-recipient pending payouts.
+
+### `claim`
+
+```rust
+pub fn claim(env: Env, invoice_id: u64, recipient: Address)
+```
+
+Pull-payment claim for an individual recipient on a released invoice.
+
+- **Caller & Auth**: Must be authorized by `recipient` (`recipient.require_auth()`), and the contract must not be paused.
+- **Eligibility**:
+  - `invoice.status` must be `InvoiceStatus::Released` (otherwise panics `"invoice not released"`).
+  - `recipient` must be present in `invoice.recipients` (otherwise panics `"recipient not in invoice"`).
+  - `invoice.claimed` at `recipient`'s index must be `0` (otherwise panics `"recipient already claimed"`).
+- **Applicable Route & Payout**: Computes the recipient's proportional share of `invoice.funded` (using `ratios` / `ratio_denominator` when configured, or `amounts[idx] / total` with the last recipient receiving the remainder), deducts any applicable platform fee (waived for addresses in the platform fee waiver list) and `tax_bps` (transferred to `tax_authority`), and sends `payout = proportional - fee - tax` in `invoice.tokens[idx]` (base token units). Routes through `execute_smart_route` if `smart_route` is enabled, or transfers directly to `recipient` otherwise.
+- **Audit & Read Endpoint**: Appends an audit log entry with action `"claim"` for `recipient`. Query [`get_recipient_claimed`](#get_recipient_claimed) to inspect a recipient's recorded claimed amount. Note that in the current contract implementation, `claim` saves the invoice without incrementing `invoice.claimed[idx]` (unlike `drip_claim`), so `get_recipient_claimed` continues to return `0` after `claim` unless `invoice.claimed` was updated via `drip_claim`.
 
 ### `trigger_scheduled_release`
 
@@ -1103,6 +1174,25 @@ pub fn get_audit_log(env: Env, id: u64) -> Vec<AuditEntry>
 
 Returns the ordered list of `{ action, actor, timestamp }` entries for an invoice.
 
+### `get_recipient_claimed`
+
+```rust
+pub fn get_recipient_claimed(env: Env, invoice_id: u64, recipient: Address) -> i128
+```
+
+Returns the recorded claimed amount for `recipient` on `invoice_id` in base token units (stroops / smallest unit of the recipient's token), or `0` if `recipient` has not claimed or is not in `invoice.recipients`.
+
+- **Drip invoices (`drip_claim`)**: Returns the cumulative vested amount withdrawn by `recipient` so far.
+- **Direct claims (`claim`)**: Returns `invoice.claimed[idx]` (currently `0` because `claim` does not mutate `invoice.claimed`).
+
+### `get_renewed_invoice_id`
+
+```rust
+pub fn get_renewed_invoice_id(env: Env, invoice_id: u64) -> Option<u64>
+```
+
+Returns `Some(successor_id)` if `invoice_id` was manually renewed via `renew_invoice`, or `None` before renewal or for unrelated/non-existent invoice IDs. Preserves the `u64` invoice ID namespace and remains readable after normal source finalization.
+
 ### `get_deposit`
 
 ```rust
@@ -1174,6 +1264,64 @@ Returns the linked dashboard contract address, if configured.
 ### `is_paused`
 
 See [Pause & Circuit Breaker](#pause--circuit-breaker).
+
+### `extend_deadline`
+
+```rust
+pub fn extend_deadline(env: Env, invoice_id: u64, new_deadline: u64, caller: Address)
+```
+
+Extends the deadline of a `Pending`, non-disputed invoice while the contract is unpaused.
+
+- **Timestamp units:** `new_deadline` is in **Unix epoch seconds** (`u64`, compared against `env.ledger().timestamp()` and must be strictly greater than `invoice.deadline`).
+- **State guards:** requires the contract not to be paused, `invoice.status == InvoiceStatus::Pending`, `!invoice.disputed`, and `new_deadline > invoice.deadline`.
+- **Caller & cosigning requirements:**
+  - `caller.require_auth()` is always enforced.
+  - **When `invoice.creator_cosigner` is `Some(cosigner)`:** both `invoice.creator.require_auth()` and `cosigner.require_auth()` are required; neither co-creators nor delegates bypass cosigning.
+  - **When `invoice.creator_cosigner` is `None`:** `caller` must be the invoice `creator`, one of its `co_creators`, or the invoice-scoped delegate assigned via `delegate_invoice(invoice_id, delegate)`.
+- **Audit & events:** appends an `extend` audit entry for `caller` and emits the `deadline_extended` event.
+
+### `delegate_invoice` / `revoke_delegate` / `get_delegate`
+
+```rust
+pub fn delegate_invoice(env: Env, invoice_id: u64, delegate: Address)
+pub fn revoke_delegate(env: Env, invoice_id: u64)
+pub fn get_delegate(env: Env, invoice_id: u64) -> Option<Address>
+```
+
+Assigns, revokes, or inspects an invoice-scoped delegate authorized to call management entry points such as `extend_deadline` when no `creator_cosigner` is configured. Delegation is strictly scoped to `invoice_id` and does not grant authority over other invoices owned by the same creator.
+
+### `set_overfunding_policy` / `get_overfunding_policy`
+
+```rust
+pub fn set_overfunding_policy(env: Env, creator: Address, invoice_id: u64, policy: OverfundingPolicy)
+pub fn get_overfunding_policy(env: Env, invoice_id: u64) -> OverfundingPolicy
+```
+
+Configures or inspects how payments exceeding the remaining invoice target are handled:
+
+| Variant | Behavior on excess payment |
+|---|---|
+| `OverfundingPolicy::Cap` *(default)* | Preserves legacy behavior by delegating to the invoice's `OverflowBehavior` setting. |
+| `OverfundingPolicy::AcceptAll` | Accepts the full payment; `funded` may exceed the total and the surplus is distributed pro-rata to recipients at release time. |
+| `OverfundingPolicy::ReturnSurplus` | Credits only the remaining amount needed to reach the invoice total and immediately refunds the excess back to the payer. |
+
+- **When editable:** only callable by `invoice.creator` (with `creator.require_auth()`) while the contract is unpaused, `invoice.status == InvoiceStatus::Pending`, and `invoice.funded == 0`. Once any payment has been credited, changes are rejected.
+- **Pre-payment inspection:** call `get_overfunding_policy(invoice_id)` before constructing a payment transaction to determine whether excess amounts will be rejected, retained for pro-rata distribution, or returned immediately.
+
+### `get_cancellation_cooldown` / `get_creator_cooldown` / `get_creator_cooldown_status`
+
+```rust
+pub fn get_cancellation_cooldown(env: Env) -> u64
+pub fn get_creator_cooldown(env: Env, creator: Address) -> u64
+pub fn get_creator_cooldown_status(env: Env, creator: Address) -> CreatorCooldownStatus
+```
+
+Inspects cancellation cooldown rules and per-creator state in **ledger sequence units** (`u64`):
+
+- `get_cancellation_cooldown()` returns the globally configured duration applied after a creator cancels an invoice (`0` means cooldowns are disabled).
+- `get_creator_cooldown(creator)` returns the ledger sequence at which `creator`'s cooldown expires (`0` if never triggered).
+- `get_creator_cooldown_status(creator)` combines both values with `env.ledger().sequence()` into a `CreatorCooldownStatus { cooldown_ledgers, cooldown_until_ledger, current_ledger, is_active, remaining_ledgers }` preflight struct so clients can cleanly distinguish a non-zero global duration (`cooldown_ledgers > 0`) from an actually active creator block (`is_active == true`, i.e. `cooldown_until_ledger > 0 && current_ledger < cooldown_until_ledger`). Once `current_ledger >= cooldown_until_ledger`, `is_active` is `false` and `remaining_ledgers` is `0`.
 
 ---
 

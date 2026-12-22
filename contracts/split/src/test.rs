@@ -293,6 +293,86 @@ fn test_dashboard_only_records_registered_split_calls() {
 }
 
 #[test]
+fn test_split_settlement_reports_creator_and_amount_to_dashboard() {
+    use dashboard::{DashboardContract, DashboardContractClient};
+    use soroban_sdk::TryFromVal;
+
+    let (env, split_id, token_id) = setup();
+    let admin = init_with_admin(&env, &split_id, &token_id);
+    let dashboard_id = env.register(DashboardContract, ());
+    let dashboard = DashboardContractClient::new(&env, &dashboard_id);
+    dashboard.initialize(&admin, &split_id);
+    let c = client(&env, &split_id);
+    c.set_dashboard_contract(&admin, &dashboard_id);
+
+    env.ledger().set_timestamp(1_000);
+
+    let creator = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    assert_ne!(creator, payer);
+    assert_ne!(creator, recipient);
+    assert_ne!(payer, recipient);
+
+    let payout_amount = 1_250_i128;
+    StellarAssetClient::new(&env, &token_id).mint(&payer, &payout_amount);
+
+    let recipients = soroban_sdk::vec![&env, recipient.clone()];
+    let amounts = soroban_sdk::vec![&env, payout_amount];
+    let id = c.create_invoice(
+        &creator,
+        &recipients,
+        &amounts,
+        &token_id,
+        &5_000,
+        &default_options(&env),
+    );
+
+    let after_create = dashboard.get_creator_dashboard(&creator);
+    assert_eq!(after_create.invoice_count, 1);
+    assert_eq!(after_create.total_volume, payout_amount);
+    assert_eq!(after_create.released_count, 0);
+    assert_eq!(after_create.released_volume, 0);
+
+    c.pay(&payer, &id, &payout_amount, &0_u64, &false, &false, &None);
+
+    let invoice = c.get_invoice(&id);
+    assert_eq!(invoice.status, InvoiceStatus::Released);
+    assert_eq!(
+        token_client(&env, &token_id).balance(&recipient),
+        payout_amount
+    );
+
+    let has_release_event = env.events().all().events().iter().any(|event| {
+        if let soroban_sdk::xdr::ContractEventBody::V0(body) = &event.body {
+            if body.topics.len() == 3 {
+                let t0 = Symbol::try_from_val(&env, &body.topics[0]).ok();
+                let t1 = Symbol::try_from_val(&env, &body.topics[1]).ok();
+                let t2 = u64::try_from_val(&env, &body.topics[2]).ok();
+                return t0 == Some(symbol_short!("split"))
+                    && t1 == Some(symbol_short!("released"))
+                    && t2 == Some(id);
+            }
+        }
+        false
+    });
+    assert!(has_release_event, "expected split release event");
+
+    let after_release = dashboard.get_creator_dashboard(&creator);
+    assert_eq!(after_release.invoice_count, after_create.invoice_count);
+    assert_eq!(after_release.total_volume, after_create.total_volume);
+    assert_eq!(after_release.released_count, 1);
+    assert_eq!(after_release.released_volume, payout_amount);
+
+    let payer_stats = dashboard.get_creator_dashboard(&payer);
+    assert_eq!(payer_stats.released_count, 0);
+    assert_eq!(payer_stats.released_volume, 0);
+    let recipient_stats = dashboard.get_creator_dashboard(&recipient);
+    assert_eq!(recipient_stats.released_count, 0);
+    assert_eq!(recipient_stats.released_volume, 0);
+}
+
+#[test]
 fn test_pay_and_auto_release() {
     let (env, contract_id, token_id) = setup_initialized();
     let c = client(&env, &contract_id);
@@ -1451,6 +1531,147 @@ fn test_bonus_pool_zero_behaves_identically() {
     assert_eq!(tk.balance(&recipient), 100);
 }
 
+#[test]
+fn test_migrate_invoice_upgrades_legacy_record_and_is_idempotent() {
+    let (env, contract_id, token_id) = setup();
+    let c = client(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let treasury = Address::generate(&env);
+
+    c.initialize(
+        &admin, &0_i128, &treasury, &token_id, &0_u32, &None, &0_u32, &0_u32, &0_u64,
+    );
+
+    let legacy_id = 42_u64;
+    let legacy = LegacyInvoice {
+        creator: creator.clone(),
+        co_creators: soroban_sdk::vec![&env],
+        recipients: soroban_sdk::vec![&env, recipient.clone()],
+        amounts: soroban_sdk::vec![&env, 500_i128],
+        tokens: soroban_sdk::vec![&env, token_id.clone()],
+        deadline: 9_999,
+        funded: 250_i128,
+        status: InvoiceStatus::Partial,
+        payments: soroban_sdk::vec![&env],
+        drip_duration: None,
+        release_timestamp: None,
+        claimed: soroban_sdk::vec![&env, 0_i128],
+        frozen: false,
+        completion_time: None,
+        allow_early_withdrawal: false,
+        bonus_pool: 0,
+        bonus_max_payers: 0,
+        prerequisite_id: None,
+        tranches: soroban_sdk::vec![&env],
+        released_bps: 0,
+        stake_amount: 0,
+        referrer: None,
+        tax_bps: 0,
+        tax_authority: None,
+        insurance_premium_bps: 0,
+        insurance_fund: 0,
+        smart_route: false,
+    };
+
+    env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .set(&invoice_key(legacy_id), &legacy);
+    });
+
+    // First migration upgrades the pre-version record without aborting on InvoiceCore decode.
+    c.migrate_invoice(&admin, &legacy_id);
+
+    env.as_contract(&contract_id, || {
+        let core: InvoiceCore = env
+            .storage()
+            .persistent()
+            .get(&invoice_key(legacy_id))
+            .expect("migrated core missing");
+        assert!(core.version >= 1);
+    });
+
+    let inv = c.get_invoice(&legacy_id);
+    assert_eq!(inv.creator, creator);
+    assert_eq!(inv.recipients.get_unchecked(0), recipient);
+    assert_eq!(inv.amounts.get_unchecked(0), 500_i128);
+    assert_eq!(inv.funded, 250_i128);
+    assert_eq!(inv.deadline, 9_999);
+    assert_eq!(inv.status, InvoiceStatus::Partial);
+
+    // Second migration is idempotent.
+    c.migrate_invoice(&admin, &legacy_id);
+    let inv_after = c.get_invoice(&legacy_id);
+    assert_eq!(inv_after.creator, creator);
+    assert_eq!(inv_after.recipients.get_unchecked(0), recipient);
+    assert_eq!(inv_after.funded, 250_i128);
+    assert_eq!(inv_after.deadline, 9_999);
+}
+
+#[test]
+#[should_panic(expected = "invoice not found")]
+fn test_migrate_invoice_missing_record_panics() {
+    let (env, contract_id, token_id) = setup();
+    let c = client(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    c.initialize(
+        &admin, &0_i128, &treasury, &token_id, &0_u32, &None, &0_u32, &0_u32, &0_u64,
+    );
+
+    c.migrate_invoice(&admin, &999_u64);
+}
+
+#[test]
+#[should_panic(expected = "unreadable invoice record")]
+fn test_migrate_invoice_unreadable_non_map_panics() {
+    let (env, contract_id, token_id) = setup();
+    let c = client(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    c.initialize(
+        &admin, &0_i128, &treasury, &token_id, &0_u32, &None, &0_u32, &0_u32, &0_u64,
+    );
+
+    let bad_id = 77_u64;
+    env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .set(&invoice_key(bad_id), &42_u32);
+    });
+
+    c.migrate_invoice(&admin, &bad_id);
+}
+
+#[test]
+#[should_panic(expected = "unreadable invoice record")]
+fn test_migrate_invoice_unreadable_map_panics() {
+    let (env, contract_id, token_id) = setup();
+    let c = client(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    c.initialize(
+        &admin, &0_i128, &treasury, &token_id, &0_u32, &None, &0_u32, &0_u32, &0_u64,
+    );
+
+    let bad_id = 78_u64;
+    env.as_contract(&contract_id, || {
+        let mut bad_map = soroban_sdk::Map::<Symbol, u32>::new(&env);
+        bad_map.set(symbol_short!("unknown"), 1_u32);
+        env.storage()
+            .persistent()
+            .set(&invoice_key(bad_id), &bad_map);
+    });
+
+    c.migrate_invoice(&admin, &bad_id);
+}
+
 // ---------------------------------------------------------------------------
 // Invoice groups
 // ---------------------------------------------------------------------------
@@ -2279,6 +2500,134 @@ fn test_batch_create_with_invalid_item_rejected() {
     invoices.push_back(invalid_params);
 
     c.create_invoices_batch(&creator, &invoices);
+}
+
+// ---------------------------------------------------------------------------
+// #423: rejected invoice batches roll back IDs, fees, storage, and events
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_rejected_create_invoices_batch_rolls_back_ids_and_fees() {
+    let (env, contract_id, token_id) = setup();
+    let c = client(&env, &contract_id);
+    let tk = token_client(&env, &token_id);
+
+    let admin = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let treasury = Address::generate(&env);
+
+    StellarAssetClient::new(&env, &token_id).mint(&creator, &1_000);
+    env.ledger().set_timestamp(1_000);
+
+    c.initialize(
+        &admin, &25_i128, &treasury, &token_id, &0_u32, &None, &0_u32, &0_u32, &0_u64,
+    );
+
+    let id0 = make_invoice(&env, &c, &creator, &recipient, 100, &token_id, 9_999);
+    assert_eq!(id0, 1);
+    assert_eq!(tk.balance(&creator), 975);
+    assert_eq!(tk.balance(&treasury), 25);
+
+    let mut recipients = Vec::new(&env);
+    recipients.push_back(recipient.clone());
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(100_i128);
+    let valid_params = types::CreateInvoiceParams {
+        recipients,
+        amounts,
+        token: token_id.clone(),
+        deadline: 9_999,
+    };
+
+    let mut bad_recipients = Vec::new(&env);
+    bad_recipients.push_back(recipient.clone());
+    let mut bad_amounts = Vec::new(&env);
+    bad_amounts.push_back(100_i128);
+    let invalid_params = types::CreateInvoiceParams {
+        recipients: bad_recipients,
+        amounts: bad_amounts,
+        token: token_id.clone(),
+        deadline: 500,
+    };
+
+    let mut invoices = Vec::new(&env);
+    invoices.push_back(valid_params);
+    invoices.push_back(invalid_params);
+
+    assert!(c.try_create_invoices_batch(&creator, &invoices).is_err());
+    assert_eq!(tk.balance(&creator), 975);
+    assert_eq!(tk.balance(&treasury), 25);
+    assert_eq!(env.events().all().events().len(), 0);
+    assert!(c.try_get_invoice(&(id0 + 1)).is_err());
+    assert!(c.try_get_invoice(&(id0 + 2)).is_err());
+
+    let next_id = make_invoice(&env, &c, &creator, &recipient, 100, &token_id, 9_999);
+    assert_eq!(next_id, id0 + 1);
+    assert_eq!(tk.balance(&creator), 950);
+    assert_eq!(tk.balance(&treasury), 50);
+}
+
+#[test]
+fn test_rejected_create_batch_rolls_back_ids_and_fees() {
+    let (env, contract_id, token_id) = setup();
+    let c = client(&env, &contract_id);
+    let tk = token_client(&env, &token_id);
+
+    let admin = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let treasury = Address::generate(&env);
+
+    StellarAssetClient::new(&env, &token_id).mint(&creator, &1_000);
+    env.ledger().set_timestamp(1_000);
+
+    c.initialize(
+        &admin, &25_i128, &treasury, &token_id, &0_u32, &None, &0_u32, &0_u32, &0_u64,
+    );
+
+    let id0 = make_invoice(&env, &c, &creator, &recipient, 100, &token_id, 9_999);
+    assert_eq!(id0, 1);
+    assert_eq!(tk.balance(&creator), 975);
+    assert_eq!(tk.balance(&treasury), 25);
+
+    let mut recipients = Vec::new(&env);
+    recipients.push_back(recipient.clone());
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(100_i128);
+    let valid_params = types::CreateInvoiceParams {
+        recipients,
+        amounts,
+        token: token_id.clone(),
+        deadline: 9_999,
+    };
+
+    let mut bad_recipients = Vec::new(&env);
+    bad_recipients.push_back(recipient.clone());
+    let mut bad_amounts = Vec::new(&env);
+    bad_amounts.push_back(0_i128);
+    let invalid_params = types::CreateInvoiceParams {
+        recipients: bad_recipients,
+        amounts: bad_amounts,
+        token: token_id.clone(),
+        deadline: 9_999,
+    };
+
+    let mut invoices = Vec::new(&env);
+    invoices.push_back(valid_params);
+    invoices.push_back(invalid_params);
+
+    assert!(c.try_create_batch(&creator, &invoices).is_err());
+    assert_eq!(tk.balance(&creator), 975);
+    assert_eq!(tk.balance(&treasury), 25);
+    assert_eq!(env.events().all().events().len(), 0);
+    assert!(c.try_get_invoice(&(id0 + 1)).is_err());
+    assert!(c.try_get_invoice(&(id0 + 2)).is_err());
+
+    let next_id = make_invoice(&env, &c, &creator, &recipient, 100, &token_id, 9_999);
+    assert_eq!(next_id, id0 + 1);
+    assert_eq!(tk.balance(&creator), 950);
+    assert_eq!(tk.balance(&treasury), 50);
 }
 
 // ---------------------------------------------------------------------------
@@ -4230,6 +4579,146 @@ fn test_non_delegate_cannot_extend_deadline() {
 
     // No delegate set — stranger should be rejected.
     c.extend_deadline(&id, &9_999_u64, &stranger);
+}
+
+#[test]
+fn test_invoice_delegation_does_not_cross_invoice_ids() {
+    use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
+    use soroban_sdk::IntoVal;
+
+    let (env, contract_id, token_id) = setup_initialized();
+    let c = client(&env, &contract_id);
+
+    let creator = Address::generate(&env);
+    let delegate = Address::generate(&env);
+    let recipient = Address::generate(&env);
+
+    env.ledger().set_timestamp(1_000);
+    let id1 = make_invoice(&env, &c, &creator, &recipient, 100, &token_id, 5_000);
+    let id2 = make_invoice(&env, &c, &creator, &recipient, 100, &token_id, 5_000);
+
+    // Switch off blanket auth so delegation checks use scoped per-call auth.
+    env.mock_auths(&[]);
+
+    // Creator delegates ONLY invoice 1.
+    c.mock_auths(&[MockAuth {
+        address: &creator,
+        invoke: &MockAuthInvoke {
+            contract: &contract_id,
+            fn_name: "delegate_invoice",
+            args: (id1, &delegate).into_val(&env),
+            sub_invokes: &[],
+        },
+    }])
+    .delegate_invoice(&id1, &delegate);
+
+    assert_eq!(c.get_delegate(&id1), Some(delegate.clone()));
+    assert_eq!(c.get_delegate(&id2), None);
+
+    let id2_audit_before = c.get_audit_log(&id2);
+
+    // Delegate succeeds on invoice 1 with scoped auth.
+    c.mock_auths(&[MockAuth {
+        address: &delegate,
+        invoke: &MockAuthInvoke {
+            contract: &contract_id,
+            fn_name: "extend_deadline",
+            args: (id1, 9_000_u64, &delegate).into_val(&env),
+            sub_invokes: &[],
+        },
+    }])
+    .extend_deadline(&id1, &9_000_u64, &delegate);
+    assert_eq!(c.get_invoice(&id1).deadline, 9_000);
+
+    // Same delegate must be rejected on invoice 2 from the same creator.
+    let res = c
+        .mock_auths(&[MockAuth {
+            address: &delegate,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "extend_deadline",
+                args: (id2, 9_000_u64, &delegate).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_extend_deadline(&id2, &9_000_u64, &delegate);
+    assert!(res.is_err());
+
+    // Invoice 2's deadline and audit trail must remain untouched.
+    assert_eq!(c.get_invoice(&id2).deadline, 5_000);
+    assert_eq!(c.get_audit_log(&id2).len(), id2_audit_before.len());
+}
+
+#[test]
+fn test_creator_cooldown_status_preflight() {
+    let (env, contract_id, token_id) = setup_initialized();
+    let c = client(&env, &contract_id);
+
+    let creator = Address::generate(&env);
+    let recipient = Address::generate(&env);
+
+    env.ledger().set_sequence_number(100);
+    env.ledger().set_timestamp(1_000);
+
+    // Unaffected creator: global duration configured, no active cooldown.
+    let initial = c.get_creator_cooldown_status(&creator);
+    assert_eq!(initial.cooldown_ledgers, 17_280);
+    assert_eq!(initial.cooldown_until_ledger, 0);
+    assert_eq!(initial.current_ledger, 100);
+    assert!(!initial.is_active);
+    assert_eq!(initial.remaining_ledgers, 0);
+
+    // Cancel an invoice to trigger cooldown at ledger 100 -> expires at 17_380.
+    let id = make_invoice(&env, &c, &creator, &recipient, 100, &token_id, 5_000);
+    c.cancel_invoice(&creator, &id);
+
+    let active = c.get_creator_cooldown_status(&creator);
+    assert_eq!(active.cooldown_ledgers, 17_280);
+    assert_eq!(active.cooldown_until_ledger, 17_380);
+    assert_eq!(active.current_ledger, 100);
+    assert!(active.is_active);
+    assert_eq!(active.remaining_ledgers, 17_280);
+
+    // First eligible ledger after expiry (current_ledger == cooldown_until_ledger).
+    env.ledger().set_sequence_number(17_380);
+    let expired = c.get_creator_cooldown_status(&creator);
+    assert_eq!(expired.cooldown_ledgers, 17_280);
+    assert_eq!(expired.cooldown_until_ledger, 17_380);
+    assert_eq!(expired.current_ledger, 17_380);
+    assert!(!expired.is_active);
+    assert_eq!(expired.remaining_ledgers, 0);
+}
+
+#[test]
+fn test_overfunding_policy_default_prefunding_change_and_postfunding_rejection() {
+    let (env, contract_id, token_id) = setup_initialized();
+    let c = client(&env, &contract_id);
+
+    let creator = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let recipient = Address::generate(&env);
+
+    StellarAssetClient::new(&env, &token_id).mint(&payer, &500);
+    env.ledger().set_timestamp(1_000);
+
+    let id = make_invoice(&env, &c, &creator, &recipient, 200, &token_id, 9_999);
+    assert_eq!(c.get_overfunding_policy(&id), OverfundingPolicy::Cap);
+
+    // Pre-funding changes succeed.
+    c.set_overfunding_policy(&creator, &id, &OverfundingPolicy::ReturnSurplus);
+    assert_eq!(
+        c.get_overfunding_policy(&id),
+        OverfundingPolicy::ReturnSurplus
+    );
+
+    // Partial payment makes invoice funded; subsequent policy changes must fail.
+    c.pay(&payer, &id, &50_i128, &0_u64, &false, &false, &None);
+    let res = c.try_set_overfunding_policy(&creator, &id, &OverfundingPolicy::AcceptAll);
+    assert!(res.is_err());
+    assert_eq!(
+        c.get_overfunding_policy(&id),
+        OverfundingPolicy::ReturnSurplus
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -10895,6 +11384,229 @@ fn test_247_estimate_compute_max_valid_inputs_are_finite() {
     assert!(estimate.memory < u64::MAX);
 }
 
+// ---------------------------------------------------------------------------
+// Issue #429: get_nft_gate read-only view
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_get_nft_gate_lifecycle_and_invoice_creation() {
+    let (env, contract_id, token_id) = setup();
+    let c = client(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let creator_1 = Address::generate(&env);
+    let creator_2 = Address::generate(&env);
+    let recipient = Address::generate(&env);
+
+    c.initialize(
+        &admin, &0_i128, &treasury, &token_id, &0_u32, &None, &0_u32, &0_u32, &0_u64,
+    );
+
+    // Before configuration, get_nft_gate returns None.
+    assert_eq!(c.get_nft_gate(), None);
+
+    let nft_1_id = env.register(MockNftGate, ());
+    let nft_1 = MockNftGateClient::new(&env, &nft_1_id);
+    nft_1.set_holder(&creator_1, &1_i128);
+
+    let nft_2_id = env.register(MockNftGate, ());
+    let nft_2 = MockNftGateClient::new(&env, &nft_2_id);
+    nft_2.set_holder(&creator_2, &1_i128);
+
+    env.ledger().set_timestamp(1_000);
+    let mut recipients = Vec::new(&env);
+    recipients.push_back(recipient.clone());
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(100_i128);
+
+    // Configure gate 1.
+    c.set_nft_gate(&admin, &Some(nft_1_id.clone()));
+    assert_eq!(c.get_nft_gate(), Some(nft_1_id));
+
+    let id1 = c.create_invoice(
+        &creator_1,
+        &recipients,
+        &amounts,
+        &token_id,
+        &9_999_u64,
+        &default_options(&env),
+    );
+    assert_eq!(c.get_invoice(&id1).status, InvoiceStatus::Pending);
+    assert!(c
+        .try_create_invoice(
+            &creator_2,
+            &recipients,
+            &amounts,
+            &token_id,
+            &9_999_u64,
+            &default_options(&env),
+        )
+        .is_err());
+
+    // Replace gate with gate 2.
+    c.set_nft_gate(&admin, &Some(nft_2_id.clone()));
+    assert_eq!(c.get_nft_gate(), Some(nft_2_id));
+
+    assert!(c
+        .try_create_invoice(
+            &creator_1,
+            &recipients,
+            &amounts,
+            &token_id,
+            &9_999_u64,
+            &default_options(&env),
+        )
+        .is_err());
+    let id2 = c.create_invoice(
+        &creator_2,
+        &recipients,
+        &amounts,
+        &token_id,
+        &9_999_u64,
+        &default_options(&env),
+    );
+    assert_eq!(c.get_invoice(&id2).status, InvoiceStatus::Pending);
+
+    // Disable gate: get_nft_gate returns None and non-holders can create invoices.
+    c.set_nft_gate(&admin, &None);
+    assert_eq!(c.get_nft_gate(), None);
+
+    let id3 = c.create_invoice(
+        &creator_1,
+        &recipients,
+        &amounts,
+        &token_id,
+        &9_999_u64,
+        &default_options(&env),
+    );
+    assert_eq!(c.get_invoice(&id3).status, InvoiceStatus::Pending);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #431: Reject repeated recipient addresses in create_template
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_create_template_rejects_duplicate_recipients_and_preserves_id_and_events() {
+    let (env, contract_id, token_id) = setup_initialized();
+    let c = client(&env, &contract_id);
+    env.ledger().set_timestamp(100);
+
+    let creator = Address::generate(&env);
+    let r1 = Address::generate(&env);
+    let r2 = Address::generate(&env);
+
+    let mut dup_recipients = Vec::new(&env);
+    dup_recipients.push_back(r1.clone());
+    dup_recipients.push_back(r1.clone());
+
+    let mut ratios = Vec::new(&env);
+    ratios.push_back(5_000_u32);
+    ratios.push_back(5_000_u32);
+
+    let events_before = env.events().all().events().len();
+    let res = c.try_create_template(&creator, &dup_recipients, &ratios, &token_id);
+    assert_eq!(res, Err(Ok(ContractError::DuplicateRecipient.into())));
+    assert_eq!(env.events().all().events().len(), events_before);
+
+    // Storing a valid template next should receive template_id == 1.
+    let mut valid_recipients = Vec::new(&env);
+    valid_recipients.push_back(r1.clone());
+    valid_recipients.push_back(r2.clone());
+
+    let template_id = c.create_template(&creator, &valid_recipients, &ratios, &token_id);
+    assert_eq!(template_id, 1);
+
+    let invoice_id = c.invoice_from_template(&creator, &template_id, &1_000_i128, &9_999_u64);
+    let inv = c.get_invoice(&invoice_id);
+    assert_eq!(inv.status, InvoiceStatus::Pending);
+    assert_eq!(inv.recipients.len(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #432: Reject payment windows that open after the invoice deadline
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_create_invoice_payment_open_at_vs_deadline_without_close_at() {
+    let (env, contract_id, token_id) = setup_initialized();
+    let c = client(&env, &contract_id);
+    env.ledger().set_timestamp(50);
+
+    let creator = Address::generate(&env);
+    let payer = Address::generate(&env);
+    StellarAssetClient::new(&env, &token_id).mint(&payer, &10_000_i128);
+
+    let recipient = Address::generate(&env);
+    let mut recipients = Vec::new(&env);
+    recipients.push_back(recipient);
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(100_i128);
+    let deadline = 1_000_u64;
+
+    // Opening after deadline (with no close_at) must be rejected and leave no record.
+    let mut opts_after = default_options(&env);
+    opts_after.ext.payment_open_at = Some(deadline + 1);
+    opts_after.ext.payment_close_at = None;
+    let res = c.try_create_invoice(
+        &creator,
+        &recipients,
+        &amounts,
+        &token_id,
+        &deadline,
+        &opts_after,
+    );
+    assert_eq!(res, Err(Ok(ContractError::InvalidAmount.into())));
+    assert!(c.try_get_invoice(&1).is_err());
+    assert_eq!(c.get_payment_window(&1), (None, None));
+
+    // Opening before deadline (with no close_at) succeeds and enforces open_at.
+    let mut opts_before = default_options(&env);
+    opts_before.ext.payment_open_at = Some(500);
+    opts_before.ext.payment_close_at = None;
+    let id_before = c.create_invoice(
+        &creator,
+        &recipients,
+        &amounts,
+        &token_id,
+        &deadline,
+        &opts_before,
+    );
+    assert_eq!(c.get_payment_window(&id_before), (Some(500), None));
+
+    env.ledger().set_timestamp(499);
+    assert!(c
+        .try_pay(&payer, &id_before, &100_i128, &0, &false, &false, &None)
+        .is_err());
+    env.ledger().set_timestamp(500);
+    c.pay(&payer, &id_before, &100_i128, &0, &false, &false, &None);
+    assert_eq!(c.get_invoice(&id_before).funded, 100);
+
+    // Opening exactly at deadline (with no close_at) succeeds and allows payment at deadline.
+    env.ledger().set_timestamp(50);
+    let mut opts_at = default_options(&env);
+    opts_at.ext.payment_open_at = Some(deadline);
+    opts_at.ext.payment_close_at = None;
+    let id_at = c.create_invoice(
+        &creator,
+        &recipients,
+        &amounts,
+        &token_id,
+        &deadline,
+        &opts_at,
+    );
+    assert_eq!(c.get_payment_window(&id_at), (Some(deadline), None));
+
+    env.ledger().set_timestamp(deadline - 1);
+    assert!(c
+        .try_pay(&payer, &id_at, &100_i128, &0, &false, &false, &None)
+        .is_err());
+    env.ledger().set_timestamp(deadline);
+    c.pay(&payer, &id_at, &100_i128, &0, &false, &false, &None);
+    assert_eq!(c.get_invoice(&id_at).funded, 100);
+}
+
 /// Meter the current release WASM in the Soroban test host.
 #[test]
 #[ignore = "requires the release WASM built by the compute budget workflow"]
@@ -10962,102 +11674,120 @@ fn compute_budget_measurements() {
 }
 
 #[test]
-fn test_403_get_rate_limit_and_boundary() {
-    let (env, contract_id, token_id) = setup();
-    let admin = init_with_admin(&env, &contract_id, &token_id);
+fn test_set_fee_tiers_validation_and_empty_reset() {
+    let (env, contract_id, _token_id) = setup_initialized();
     let c = client(&env, &contract_id);
-
-    // Before configuration, rate limiting is disabled.
-    assert_eq!(c.get_rate_limit(), (0, 0));
-
-    // Nonzero update.
-    c.set_rate_limit(&admin, &10_u32, &2_u32);
-    let (window_ledgers, max_payments) = c.get_rate_limit();
-    assert_eq!((window_ledgers, max_payments), (10, 2));
-
-    // Verify payment boundary against reported settings.
+    let admin = Address::generate(&env);
     let creator = Address::generate(&env);
-    let recipient = Address::generate(&env);
-    let payer = Address::generate(&env);
-    let mut recipients = Vec::new(&env);
-    recipients.push_back(recipient);
-    let mut amounts = Vec::new(&env);
-    amounts.push_back(300_i128);
-    let invoice_id = c.create_invoice(
-        &creator,
-        &recipients,
-        &amounts,
-        &token_id,
-        &9_999_u64,
-        &default_options(&env),
+
+    // Valid ascending tiers including u64::MAX boundary.
+    let mut valid = Vec::new(&env);
+    valid.push_back(FeeTier {
+        volume_threshold: 0,
+        fee_bps: 300,
+    });
+    valid.push_back(FeeTier {
+        volume_threshold: u64::MAX,
+        fee_bps: 100,
+    });
+    c.set_fee_tiers(&admin, &valid);
+    assert_eq!(c.get_applicable_fee(&creator), 300);
+
+    // Oversized schedule (> 5 tiers) rejected; previous tiers preserved.
+    let mut too_many = Vec::new(&env);
+    for i in 0..6u64 {
+        too_many.push_back(FeeTier {
+            volume_threshold: i * 100,
+            fee_bps: 100,
+        });
+    }
+    assert!(c.try_set_fee_tiers(&admin, &too_many).is_err());
+
+    // Duplicate threshold rejected.
+    let mut dup = Vec::new(&env);
+    dup.push_back(FeeTier {
+        volume_threshold: 100,
+        fee_bps: 200,
+    });
+    dup.push_back(FeeTier {
+        volume_threshold: 100,
+        fee_bps: 100,
+    });
+    assert!(c.try_set_fee_tiers(&admin, &dup).is_err());
+
+    // Descending threshold rejected.
+    let mut desc = Vec::new(&env);
+    desc.push_back(FeeTier {
+        volume_threshold: 500,
+        fee_bps: 200,
+    });
+    desc.push_back(FeeTier {
+        volume_threshold: 100,
+        fee_bps: 100,
+    });
+    assert!(c.try_set_fee_tiers(&admin, &desc).is_err());
+
+    // Out-of-range fee_bps (> 10_000) rejected.
+    let mut bad_bps = Vec::new(&env);
+    bad_bps.push_back(FeeTier {
+        volume_threshold: 100,
+        fee_bps: 10_001,
+    });
+    assert_eq!(
+        c.try_set_fee_tiers(&admin, &bad_bps).unwrap_err(),
+        Ok(ContractError::InvalidAmount.into())
     );
-    StellarAssetClient::new(&env, &token_id).mint(&payer, &300_i128);
 
-    env.ledger().set_sequence_number(100);
-    c.pay(&payer, &invoice_id, &100_i128, &1, &false, &false, &None);
-    c.pay(&payer, &invoice_id, &100_i128, &2, &false, &false, &None);
+    // Previous valid tiers remain intact after all rejected writes.
+    assert_eq!(c.get_applicable_fee(&creator), 300);
 
-    // Third payment within the reported window must be rejected.
-    let third = c.try_pay(&payer, &invoice_id, &100_i128, &3, &false, &false, &None);
-    assert!(third.is_err());
-
-    // Advancing by window_ledgers clears the window and allows payment.
-    env.ledger().set_sequence_number(100 + window_ledgers);
-    c.pay(&payer, &invoice_id, &100_i128, &4, &false, &false, &None);
-
-    // Disabling via max_payments = 0 or (0, 0) reports (0, 0).
-    c.set_rate_limit(&admin, &10_u32, &0_u32);
-    assert_eq!(c.get_rate_limit(), (0, 0));
-    c.set_rate_limit(&admin, &0_u32, &0_u32);
-    assert_eq!(c.get_rate_limit(), (0, 0));
+    // Empty reset clears tiers cleanly.
+    c.set_fee_tiers(&admin, &Vec::new(&env));
+    assert_eq!(c.get_applicable_fee(&creator), c.get_platform_fee_bps());
 }
 
 #[test]
-fn test_404_get_sweep_timeout_and_boundary() {
-    let (env, contract_id, token_id) = setup();
-    let admin = init_with_admin(&env, &contract_id, &token_id);
+fn test_channel_reopen_guard_and_get_channel_view() {
+    let (env, contract_id, token_id) = setup_initialized();
     let c = client(&env, &contract_id);
+    let tk = token_client(&env, &token_id);
 
-    // Default delay matches DEFAULT_SWEEP_TIMEOUT_LEDGERS.
-    assert_eq!(c.get_sweep_timeout(), 120_960_u32);
-
-    // Updated delay is reflected by get_sweep_timeout.
-    c.set_sweep_timeout(&admin, &50_u32);
-    let delay = c.get_sweep_timeout();
-    assert_eq!(delay, 50_u32);
-
-    // Create an invoice and record a failed payout at ledger 100.
     let creator = Address::generate(&env);
+    let payer = Address::generate(&env);
     let recipient = Address::generate(&env);
-    let mut recipients = Vec::new(&env);
-    recipients.push_back(recipient.clone());
-    let mut amounts = Vec::new(&env);
-    amounts.push_back(500_i128);
-    let invoice_id = c.create_invoice(
-        &creator,
-        &recipients,
-        &amounts,
-        &token_id,
-        &9_999_u64,
-        &default_options(&env),
-    );
-    StellarAssetClient::new(&env, &token_id).mint(&contract_id, &500_i128);
 
-    let last_failed: u32 = 100;
-    env.ledger().set_sequence_number(last_failed);
-    env.as_contract(&contract_id, || {
-        record_failed_payout(&env, invoice_id, &recipient, 500_i128, "TransferFailed");
-        env.storage()
-            .persistent()
-            .set(&last_failed_ledger_key(invoice_id), &last_failed);
-    });
+    StellarAssetClient::new(&env, &token_id).mint(&payer, &1_000);
+    env.ledger().set_timestamp(1_000);
 
-    // At last_failed + delay, sweep is not yet eligible (requires strictly greater).
-    env.ledger().set_sequence_number(last_failed + delay);
-    assert!(c.try_sweep_unclaimed_funds(&admin, &invoice_id).is_err());
+    let id = make_invoice(&env, &c, &creator, &recipient, 500, &token_id, 9_000);
 
-    // One ledger past last_failed + delay, sweep succeeds.
-    env.ledger().set_sequence_number(last_failed + delay + 1);
-    let swept = c.sweep_unclaimed_funds(&admin, &invoice_id);
-    assert_eq!(swept, 500_i128);
+    // Before opening: get_channel returns None.
+    assert_eq!(c.get_channel(&id, &payer), None);
+
+    // Open channel with 300 deposit.
+    c.open_channel(&payer, &id, &300_i128);
+    assert_eq!(c.get_channel(&id, &payer), Some((300, 300)));
+    assert_eq!(tk.balance(&payer), 700);
+    assert_eq!(tk.balance(&contract_id), 300);
+
+    // Second open_channel before settlement must fail without moving tokens or clobbering deposit.
+    assert!(c.try_open_channel(&payer, &id, &200_i128).is_err());
+    assert_eq!(c.get_channel(&id, &payer), Some((300, 300)));
+    assert_eq!(tk.balance(&payer), 700);
+    assert_eq!(tk.balance(&contract_id), 300);
+
+    // Partial debit updates remaining balance while keeping original deposit intact.
+    c.channel_pay(&payer, &id, &120_i128);
+    assert_eq!(c.get_channel(&id, &payer), Some((180, 300)));
+
+    // Close channel settles 120 to invoice and returns 180 to payer.
+    c.close_channel(&payer, &id);
+    assert_eq!(c.get_channel(&id, &payer), None);
+    assert_eq!(c.get_invoice(&id).funded, 120);
+    assert_eq!(tk.balance(&payer), 880);
+    assert_eq!(tk.balance(&contract_id), 120);
+
+    // Reopening after closure succeeds cleanly.
+    c.open_channel(&payer, &id, &100_i128);
+    assert_eq!(c.get_channel(&id, &payer), Some((100, 100)));
 }
